@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <title>Minesweeper</title>
-  <meta name="description" content="Mobile-friendly classic Minesweeper with offline play and customizable board sizes." />
+  <meta name="description" content="Mobile-friendly classic Minesweeper with offline play, long-press flagging, chord reveal, and customizable board sizes." />
   <meta name="theme-color" content="#0f172a" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -383,7 +383,8 @@ body {
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
-  touch-action: manipulation;
+  -webkit-user-drag: none;
+  touch-action: none;
 }
 
 .cell {
@@ -405,7 +406,9 @@ body {
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
+  -webkit-user-drag: none;
   -webkit-tap-highlight-color: transparent;
+  touch-action: none;
   overflow: hidden;
   transition: transform 0.08s ease, background-color 0.1s ease;
 }
@@ -849,8 +852,9 @@ body {
     hard: 0.22,
   };
 
-  const LONG_PRESS_MS = 450;
-  const MOVE_CANCEL_PX = 10;
+  const LONG_PRESS_MS = 420;
+  const MOVE_CANCEL_PX = 12;
+  const CONTEXT_SUPPRESS_MS = 900;
   const BEST_TIME_PREFIX = "minesweeper_best_v1_";
   const SOUND_PREF_KEY = "minesweeper_sound_v1";
 
@@ -879,12 +883,16 @@ body {
   const pressState = {
     timer: null,
     pointerId: null,
+    pointerType: "",
     row: -1,
     col: -1,
     startX: 0,
     startY: 0,
     longPressed: false,
     el: null,
+    lastLongPressRow: -1,
+    lastLongPressCol: -1,
+    lastLongPressTime: 0,
   };
 
   let audioCtx = null;
@@ -1473,8 +1481,23 @@ body {
       pressState.el = null;
     }
     pressState.pointerId = null;
+    pressState.pointerType = "";
     pressState.row = -1;
     pressState.col = -1;
+  }
+
+  function recordLongPress(row, col) {
+    pressState.longPressed = true;
+    pressState.lastLongPressRow = row;
+    pressState.lastLongPressCol = col;
+    pressState.lastLongPressTime = Date.now();
+  }
+
+  function wasRecentLongPress(row, col) {
+    if (pressState.lastLongPressRow !== row || pressState.lastLongPressCol !== col) {
+      return false;
+    }
+    return Date.now() - pressState.lastLongPressTime < CONTEXT_SUPPRESS_MS;
   }
 
   function getCellFromEvent(event) {
@@ -1486,6 +1509,17 @@ body {
       col: Number(target.dataset.col),
     };
   }
+
+  // Prevent iOS Safari text selection, callout sheet, and scroll cancellation during hold
+  boardEl.addEventListener("touchstart", (event) => {
+    if (event.target.closest(".cell")) {
+      event.preventDefault();
+    }
+  }, { passive: false });
+
+  boardEl.addEventListener("selectstart", (event) => {
+    event.preventDefault();
+  });
 
   // Board pointer events (handles click, tap, long-press flag, chord)
   boardEl.addEventListener("pointerdown", (event) => {
@@ -1499,6 +1533,7 @@ body {
     cancelLongPress();
 
     pressState.pointerId = event.pointerId;
+    pressState.pointerType = event.pointerType || "";
     pressState.row = hit.row;
     pressState.col = hit.col;
     pressState.startX = event.clientX;
@@ -1509,26 +1544,17 @@ body {
     const cell = state.board[hit.row][hit.col];
     if (!cell.isRevealed) {
       faceIconEl.textContent = "😮";
-      if (state.inputMode === "reveal" && event.pointerType !== "mouse") {
+      if (state.inputMode === "reveal") {
         hit.el.classList.add("pressing");
+        const activeRow = hit.row;
+        const activeCol = hit.col;
         pressState.timer = window.setTimeout(() => {
           pressState.timer = null;
-          pressState.longPressed = true;
           if (pressState.el) {
             pressState.el.classList.remove("pressing");
           }
-          toggleFlag(hit.row, hit.col, true);
-        }, LONG_PRESS_MS);
-      } else if (state.inputMode === "reveal") {
-        // Also support mouse hold on laptops/PCs
-        hit.el.classList.add("pressing");
-        pressState.timer = window.setTimeout(() => {
-          pressState.timer = null;
-          pressState.longPressed = true;
-          if (pressState.el) {
-            pressState.el.classList.remove("pressing");
-          }
-          toggleFlag(hit.row, hit.col, true);
+          recordLongPress(activeRow, activeCol);
+          toggleFlag(activeRow, activeCol, true);
         }, LONG_PRESS_MS);
       }
     }
@@ -1552,6 +1578,7 @@ body {
     cancelLongPress();
     updateHud();
 
+    // Never reveal or re-toggle immediately after a long-press flag
     if (longPressed || row < 0 || col < 0) return;
 
     const cell = state.board[row][col];
@@ -1566,13 +1593,15 @@ body {
     }
   });
 
-  boardEl.addEventListener("pointercancel", () => {
+  boardEl.addEventListener("pointercancel", (event) => {
+    if (pressState.pointerId !== null && pressState.pointerId !== event.pointerId) return;
     cancelLongPress();
     updateHud();
   });
 
-  boardEl.addEventListener("pointerleave", () => {
-    if (pressState.pointerId !== null) {
+  boardEl.addEventListener("pointerleave", (event) => {
+    // Only cancel on mouse leaving the board; touch pointers can drift slightly near cell edges
+    if (event.pointerType === "mouse" && pressState.pointerId !== null) {
       cancelLongPress();
       updateHud();
     }
@@ -1580,11 +1609,55 @@ body {
 
   boardEl.addEventListener("contextmenu", (event) => {
     event.preventDefault();
+    event.stopPropagation();
     const hit = getCellFromEvent(event);
     if (!hit) return;
+
+    // Ignore synthetic contextmenu fired by mobile browser right after our long-press already toggled the flag
+    if (wasRecentLongPress(hit.row, hit.col)) {
+      return;
+    }
+
     initAudio();
+
+    // If a touch hold is still active when the browser fires contextmenu first, flag once and block pointerup reveal
+    if (pressState.pointerId !== null && pressState.row === hit.row && pressState.col === hit.col) {
+      if (pressState.timer !== null) {
+        window.clearTimeout(pressState.timer);
+        pressState.timer = null;
+      }
+      if (pressState.el) {
+        pressState.el.classList.remove("pressing");
+      }
+      recordLongPress(hit.row, hit.col);
+      toggleFlag(hit.row, hit.col, true);
+      return;
+    }
+
     cancelLongPress();
     toggleFlag(hit.row, hit.col, false);
+  });
+
+  // Suppress synthetic click after pointer/touch interactions (keep keyboard Enter/Space working)
+  boardEl.addEventListener("click", (event) => {
+    const hit = getCellFromEvent(event);
+    if (!hit) return;
+    if (event.detail > 0 || wasRecentLongPress(hit.row, hit.col)) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    initAudio();
+    const cell = state.board[hit.row][hit.col];
+    if (state.inputMode === "flag") {
+      if (cell.isRevealed) {
+        chordCell(hit.row, hit.col);
+      } else {
+        toggleFlag(hit.row, hit.col, false);
+      }
+    } else {
+      revealCell(hit.row, hit.col);
+    }
   });
 
   // Keyboard support for accessibility
